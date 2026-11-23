@@ -54,7 +54,7 @@ habitat:
 
       agent_1_main_humanoid_detector_sensor:
         human_id: 100
-        human_pixel_threshold: 10000
+        human_pixel_threshold: 7500
         return_image: False
         is_return_image_bbox: False
 

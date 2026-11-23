@@ -26,6 +26,7 @@ Pengkun Zheng<sup>3,†</sup>, Yajun Zheng<sup>3</sup>, Ying Zhang<sup>3</sup>, 
 
 ## News
 
+- **[2026-11-23]** The [simulation data collection](#simulation-data-collection) and rollout filtering scripts are available.
 - **[2026-11-11]** Model weights are available on [Hugging Face](https://huggingface.co/dddsky/dobottrack).
 - **[2026-10-30]** Training and Habitat evaluation code are available.
 
@@ -140,34 +141,49 @@ Obtain the DT, STT and AT episode files and Spot robot assets from the original 
 
 ### Simulation data collection
 
-The four scripts in `trackvla_bench/` provide expert rollout collection, reversed-episode generation, and training-sample packing. Run the following commands in the activated `dobottrack-sim` virtual environment after preparing the assets above.
+The expert collector in `trackvla_bench/` runs against the training episodes and saves RGB and target-mask videos, per-step records (`*_info.json`), and per-episode summaries. Use the simulator environment and assets described above.
 
-**1. Collect expert rollouts.** From the repository root, enter `trackvla_bench/` so relative asset paths resolve correctly:
+| Collection profile | Task | Simulator seed | Backoff distance (m) | Minimum following rate |
+| --- | --- | ---: | ---: | ---: |
+| `stt` | STT | 2 | 1.40 | 0.90 |
+| `dt` | DT | 2 | 1.40 | 0.70 |
+| `at` | AT | 2 | 1.40 | 0.80 |
+| `dt-extra` | DT | 100 | 1.35 | 0.70 |
 
-```bash
-cd trackvla_bench
-PYTHONPATH="$PWD/habitat-lab:$PWD:${PYTHONPATH:-}" python run.py \
-  --run-type eval \
-  --exp-config habitat-lab/habitat/config/benchmark/nav/track/track_train_dt.yaml \
-  --split-id 0 --split-num 1 \
-  --save-path ../outputs/collection/dt/seed_101 \
-  habitat.simulator.seed=101
-```
+The DT batches use the same DT training episode definitions and are collected independently with the seed and backoff distance above. Backoff starts when the person is closer than the configured distance. The expert uses a 1.5 m path lookahead, samples NavMesh clearance to steer around obstacles, and turns to face the target while moving.
 
-`run.py` uses `--run-type eval` to execute the expert collector, even when reading **training** episodes. Repeat with `track_train_stt.yaml` and `track_train_at.yaml`, using separate `stt/seed_101` and `at/seed_101` output directories. The collector writes RGB / mask videos, motion records (`*_info.json`), and episode summaries.
-
-For deterministic full-coverage chunks, add `--full-coverage-splits --episodes-per-split N`, set `--split-num` to `ceil(total_episodes / N)`, and run all split IDs. Give parallel collectors separate output roots.
-
-**2. Pack successful rollouts into training samples.** From the same directory:
+**1. Collect the four batches.** Run these commands from the repository root:
 
 ```bash
-python make_track_data.py \
-  --input_root ../outputs/collection/dt \
-  --output_root ../outputs/sim_dataset/dt_train \
-  --only_success --horizon 8 --dt 0.1
+COLLECTION_ROOT="$PWD/outputs/collection"
+for profile in stt dt at dt-extra; do
+  GPU_ID=0 bash trackvla_bench/collect_training_rollouts.bash "$profile" "$COLLECTION_ROOT"
+done
 ```
 
-The packer expects `seed_*/<scene>/` under the input root, as produced by the command above. It creates `frames/`, `masks/`, `jsonl/`, and `dataset.json`, integrating recorded motions into 8 future egocentric waypoints with `dt=0.1`. Repeat for STT and AT. Observation histories are assembled during training with `data.num_history_frames=8` and `data.history_frame_interval=1` (historical stride 2).
+Each batch contains 7,257 input episodes, divided into 1,452 splits of up to 5 episodes. The launcher uses `run.py --run-type eval` with the training YAML, a 1.2 m follow distance, and a 2.0 m slowdown radius. For parallel collection, assign non-overlapping split ranges with `START_SPLIT` (inclusive), `END_SPLIT` (exclusive), and `GPU_ID`. Keep the same collection root across the splits of a profile.
+
+**2. Select and pack the rollouts.** Use `--min-following-rate` to require both `success > 0` and the profile's following-rate threshold. Following rate is the number of following steps divided by the total steps. When the original rollout succeeded, the selector skips its `__dup` retries. It also skips rollouts without both videos or with unequal RGB and mask frame counts.
+
+```bash
+DATA_ROOT="$PWD/outputs/sim_dataset"
+for profile in stt dt at dt-extra; do
+  case "$profile" in
+    stt) rate=0.90 ;;
+    at) rate=0.80 ;;
+    dt|dt-extra) rate=0.70 ;;
+  esac
+  python trackvla_bench/make_track_data.py \
+    --input_root "$COLLECTION_ROOT/$profile" \
+    --output_root "$DATA_ROOT/$profile" \
+    --min-following-rate "$rate" --horizon 8 --dt 0.1 \
+    --instruction-map "$PWD/trackvla_bench/instructions_en_to_zh.json"
+done
+```
+
+Each packed root contains `frames/`, `masks/`, `jsonl/`, and `dataset.json`. The packer integrates the recorded actions with an inclusive horizon: `--horizon 8` writes nine trajectory points at 0.1 s intervals, starting 0.1 s after the current frame. Use both packed DT manifests as separate training inputs.
+
+The collector emits English instructions. Use `dataset.json` for English training or `dataset_cn.json` for Chinese training. The command above uses the [English-to-Chinese lookup table](trackvla_bench/instructions_en_to_zh.json) from the original simulation data preparation. Each key is an exact English instruction. The Chinese manifest changes only the `instruction` field and uses the same frame and mask archives. Omit `--instruction-map` to generate just the English manifest. If a new rollout introduces an instruction missing from the table, the packer reports it so you can add the translation.
 
 ## 3. Model weights
 

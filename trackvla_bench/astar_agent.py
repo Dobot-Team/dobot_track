@@ -246,7 +246,7 @@ def evaluate_agent(
                 
                 if record_info["pixel_count"] <= 1:
                     pixel_count_zero += 1
-                    if pixel_count_zero > 16:
+                    if pixel_count_zero >= 20:
                         status = 'Pixel Lost'
                         finished = False
                         break

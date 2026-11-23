@@ -54,13 +54,13 @@ habitat:
 
       agent_1_main_humanoid_detector_sensor:
         human_id: 100
-        human_pixel_threshold: 10000
+        human_pixel_threshold: 7500
         return_image: False
         is_return_image_bbox: False
 
       agent_1_other_humanoid_detector_sensor:
         human_id: 100
-        human_pixel_threshold: 10000
+        human_pixel_threshold: 8000
         return_image: False
         is_return_image_bbox: False
 
@@ -88,6 +88,8 @@ habitat:
 
       agent_1_oracle_follow_action:
         type: OracleNavCoordinateActionForRobot
+        follow_distance: 1.2
+        slow_down_radius: 1.2
         collision_threshold: 1e-5
         allow_back: True
         allow_dyn_slide: True

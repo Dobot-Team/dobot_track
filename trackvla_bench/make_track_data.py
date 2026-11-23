@@ -7,7 +7,6 @@
 
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -126,11 +125,28 @@ def collect_episode_pairs(input_root: Path) -> List[EpisodePaths]:
     return episodes
 
 
-def should_keep_episode(run_dir: Path, stem: str, only_success: bool) -> bool:
-    if not only_success: return True
+def should_keep_episode(
+    run_dir: Path, stem: str, only_success: bool, min_following_rate: Optional[float] = None,
+) -> bool:
+    if not only_success and min_following_rate is None:
+        return True
     status = load_episode_status(run_dir / f"{stem}.json")
     if not status: return False
     success_val = status.get("success")
+    if min_following_rate is not None:
+        rate = status.get("following_rate", 0.0)
+        if not (
+            isinstance(success_val, (int, float)) and success_val > 0
+            and isinstance(rate, (int, float)) and rate >= min_following_rate
+        ):
+            return False
+        original_stem, duplicate, _ = stem.partition("__dup")
+        if duplicate:
+            original = load_episode_status(run_dir / f"{original_stem}.json") or {}
+            original_success = original.get("success")
+            if isinstance(original_success, (int, float)) and original_success > 0:
+                return False
+        return True
     finish = status.get("finish")
     following_rate = status.get("following_rate", 0.0)
     status_str = str(status.get("status", "")).lower()
@@ -139,15 +155,43 @@ def should_keep_episode(run_dir: Path, stem: str, only_success: bool) -> bool:
            ("success" in status_str)
 
 
+def write_translated_manifest(output: Path, samples: List[dict], mapping: Dict[str, str]) -> None:
+    instructions = {sample["instruction"] for sample in samples}
+    missing = sorted(text for text in instructions if not isinstance(mapping.get(text), str) or not mapping[text].strip())
+    if missing:
+        raise ValueError(f"Missing Chinese translations for {len(missing)} instructions: {missing[:5]}")
+    with output.open("x", encoding="utf-8") as handle:
+        handle.write("[")
+        for index, sample in enumerate(samples):
+            if index:
+                handle.write(",\n")
+            translated = dict(sample, instruction=mapping[sample["instruction"]])
+            json.dump(translated, handle, ensure_ascii=False)
+        handle.write("]\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Make TrackVLA training data with Masks (ZIP based)")
     parser.add_argument("--input_root", type=str, required=True)
     parser.add_argument("--output_root", type=str, required=True)
     parser.add_argument("--only_success", action="store_true")
+    parser.add_argument("--min-following-rate", type=float, metavar="RATE",
+                        help="Require success and a following rate at least RATE (0 to 1).")
+    parser.add_argument("--instruction-map", type=Path, metavar="JSON",
+                        help="English-to-Chinese mapping for a separate dataset_cn.json.")
     parser.add_argument("--instruction", type=str, default=None)
     parser.add_argument("--horizon", type=int, default=8)
     parser.add_argument("--dt", type=float, default=0.1)
     args = parser.parse_args()
+    if args.min_following_rate is not None and not 0 <= args.min_following_rate <= 1:
+        parser.error("--min-following-rate must be between 0 and 1")
+
+    mapping = None
+    if args.instruction_map is not None:
+        with args.instruction_map.open(encoding="utf-8") as handle:
+            mapping = json.load(handle)
+        if not isinstance(mapping, dict):
+            parser.error("--instruction-map must contain a JSON object")
 
     output_root = Path(args.output_root).resolve()
     frames_root = output_root / "frames"
@@ -164,7 +208,8 @@ def main():
     valid_episode_count = 0 
 
     for ep in episodes:
-        if not should_keep_episode(ep.run_dir, ep.stem, args.only_success): continue
+        if not should_keep_episode(ep.run_dir, ep.stem, args.only_success, args.min_following_rate):
+            continue
         if ep.mp4 is None or ep.mask_mp4 is None: continue 
 
         # ==========================================
@@ -172,7 +217,17 @@ def main():
         # ==========================================
         temp_frames_dir = frames_root / ep.seed_dir.name / ep.run_dir.name / f"{ep.stem}_temp"
         frame_paths = extract_frames_ffmpeg(ffmpeg_path, ep.mp4, temp_frames_dir)
-        if not frame_paths: continue
+        if not frame_paths:
+            shutil.rmtree(temp_frames_dir)
+            continue
+
+        temp_mask_dir = masks_root / ep.seed_dir.name / ep.run_dir.name / f"{ep.stem}_mask_temp"
+        mask_frame_paths = extract_frames_ffmpeg(ffmpeg_path, ep.mask_mp4, temp_mask_dir)
+        if args.min_following_rate is not None and len(frame_paths) != len(mask_frame_paths):
+            print(f"Skipping {ep.run_dir / ep.stem}: RGB/mask frame counts differ.")
+            shutil.rmtree(temp_frames_dir)
+            shutil.rmtree(temp_mask_dir)
+            continue
 
         abs_frames_file_dir = frames_root / ep.seed_dir.name / ep.run_dir.name
         ensure_dir(abs_frames_file_dir)
@@ -190,9 +245,6 @@ def main():
         # ==========================================
         # 2. 提取并处理 Mask (打包为 ZIP，后缀依然叫 .masks)
         # ==========================================
-        temp_mask_dir = masks_root / ep.seed_dir.name / ep.run_dir.name / f"{ep.stem}_mask_temp"
-        mask_frame_paths = extract_frames_ffmpeg(ffmpeg_path, ep.mask_mp4, temp_mask_dir)
-        
         pixel_counts: Dict[str, int] = {}
         abs_mask_file_dir = masks_root / ep.seed_dir.name / ep.run_dir.name
         ensure_dir(abs_mask_file_dir)
@@ -216,7 +268,9 @@ def main():
         # ==========================================
         steps = load_episode_info(ep.info_json)
         actions_full = build_actions_from_info(steps)
-        status = load_episode_status(ep.run_dir / f"{ep.stem}.json")
+        status = load_episode_status(ep.run_dir / f"{ep.stem}.json") or {}
+        if not actions_full:
+            continue
         
         desired_len = len(frame_paths)
         if len(actions_full) < desired_len:
@@ -264,6 +318,8 @@ def main():
 
     with open(output_root / "dataset.json", "w") as f:
         json.dump(all_samples, f)
+    if mapping is not None:
+        write_translated_manifest(output_root / "dataset_cn.json", all_samples, mapping)
     
     print("Done.")
     print(f"Total valid episodes processed: {valid_episode_count}")

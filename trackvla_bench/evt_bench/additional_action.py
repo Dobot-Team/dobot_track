@@ -822,7 +822,8 @@ class OracleNavCoordinateActionForRobot(BaseVelNonCylinderAction):  # type: igno
     this boundary makes collected actions consistent with deployment limits.
     """
 
-    LOOKAHEAD_DIST = 0.8
+    LOOKAHEAD_DIST = 1.5
+    ACTION_VELOCITY_SCALE = 1.25
     KP_LIN = 1.5
     KP_ANG = 2.0
     KP_BACK = 3.2
@@ -1009,9 +1010,12 @@ class OracleNavCoordinateActionForRobot(BaseVelNonCylinderAction):  # type: igno
             self._config.min_yaw_speed,
             self._config.max_yaw_speed,
         )
+        # Limit the lateral action label and executed command on the same scale.
+        dy_limit = 0.6 * self.ACTION_VELOCITY_SCALE
+        smoothed_physical[1] = np.clip(smoothed_physical[1], -dy_limit, dy_limit)
         self.last_computed_physical_velocity = smoothed_physical.astype(np.float32)
         self.last_computed_velocity = np.clip(
-            self.last_computed_physical_velocity / physical_limits,
+            self.last_computed_physical_velocity / np.array([1.5, self.ACTION_VELOCITY_SCALE, self.ACTION_VELOCITY_SCALE], dtype=np.float32),
             -1.0,
             1.0,
         ).astype(np.float32)
@@ -1044,22 +1048,51 @@ class OracleNavCoordinateActionForRobot(BaseVelNonCylinderAction):  # type: igno
         tolerance = self._config.follow_distance_tolerance
         distance_error = human_distance - self._config.follow_distance
 
-        if distance_error < -tolerance:
+        backoff_distance = self._config.backoff_distance
+        if human_distance < backoff_distance:
             # Move directly away from the person; lateral motion avoids the
             # unstable "turn first, then reverse" behavior near the boundary.
             linear_speed = min(
                 self._config.max_forward_speed,
-                -distance_error * self.KP_BACK,
+                (backoff_distance - human_distance) * self.KP_BACK,
             )
             forward, tangent = self._local_linear_velocity(-human_vector, linear_speed)
+            # Backoff gain directly sets the normalized longitudinal request.
+            # Convert it to the units expected by the shared velocity smoother.
+            backoff_dx = float(np.clip(forward, -1.0, 1.0))
+            forward = backoff_dx * 1.5
             yaw = self._steering_yaw(self._robot_forward_2d, human_vector)
         elif goal_distance <= tolerance:
             forward, tangent = 0.0, 0.0
             yaw = self._steering_yaw(self._robot_forward_2d, human_vector)
         else:
             linear_speed = self._get_target_speed(goal_distance)
+            pf = self._sim.pathfinder
+            norm = np.linalg.norm(nav_vector)
+            if norm > 1e-5:
+                best_score = -float("inf")
+                desired = nav_vector / norm
+                for angle in (0, 10, -10, 20, -20, 30, -30, 40, -40, 50, -50, 60, -60, 70, -70, 80, -80):
+                    rad = np.deg2rad(angle)
+                    dx, dz = desired
+                    direction = np.array([dx*np.cos(rad)-dz*np.sin(rad), dx*np.sin(rad)+dz*np.cos(rad)])
+                    clearance = 0.30
+                    for dist in (0.15, 0.25, 0.35, 0.45, 0.55):
+                        candidate = robot_pos.copy()
+                        candidate[[0,2]] += direction * dist
+                        reached = np.asarray(pf.try_step_no_sliding(robot_pos, candidate))
+                        if np.linalg.norm(reached[[0,2]] - candidate[[0,2]]) > 0.025:
+                            clearance = -1
+                            break
+                        clearance = min(clearance, pf.distance_to_closest_obstacle(reached, 0.30))
+                    score = clearance * 4 + float(np.dot(direction, desired))
+                    if score > best_score:
+                        best_score = score
+                        nav_vector = direction
+                if best_score < 0:
+                    linear_speed = 0.0
             forward, tangent = self._local_linear_velocity(nav_vector, linear_speed)
-            yaw = self._steering_yaw(self._robot_forward_2d, nav_vector)
+            yaw = self._steering_yaw(self._robot_forward_2d, human_vector)
 
         # BaseVelNonCylinderAction maps its second component to -Z, so negate
         # the right-positive tangent command before handing it over.
@@ -1188,6 +1221,7 @@ class OracleFollowActionConfig(ActionConfig):
     max_yaw_speed: float = 3.75
     follow_distance: float = 1.5
     follow_distance_tolerance: float = 0.15
+    backoff_distance: float = 1.40
     slow_down_radius: float = 2.0
     min_approach_speed: float = 1.0
 
