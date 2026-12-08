@@ -181,6 +181,51 @@ gather without a GPU-to-CPU synchronization each frame. These tools send no
 robot commands. A known prompt's first-use initialization and model loading are
 outside steady-state latency.
 
+## Native PyTorch streaming replay
+
+For a device with CUDA-capable PyTorch but without the complete TensorRT-LLM
+toolchain, the existing `common.StreamingVision` cache can also be used with the
+native PyTorch policy. This retains the trained Mask, Box and Action queries
+and mask decoding. It does not build engines or require calibration labels.
+
+Use the model environment from the root README, including the pinned SAM2
+source. Supply one contiguous RGB episode with zero-padded image filenames
+(`000001.jpg`, `000002.jpg`, ...), sampled at the checkpoint's observation
+cadence. The replay consumes files in lexicographic order without pacing.
+
+```bash
+python deploy/dobottrack/streaming_pytorch.py \
+  --work "$PWD/outputs/native_streaming" \
+  --checkpoint "$CKPT" --config "$CONFIG" --base "$BASE" --sam "$SAM" \
+  --frames-dir /path/to/ordered_rgb_frames \
+  --instruction "Track the person in front of you." --mode compare
+```
+
+Use `--mode cached` to run only the cached policy. Each replay starts with an
+empty agent and cache; missing history slots retain the agent's existing
+padding semantics. The JSON report records per-frame trajectories, grounding,
+policy latency, peak PyTorch allocated memory and, in comparison mode,
+absolute trajectory differences and median speedup. The default excludes the
+first four decisions from steady-state statistics; full-history statistics
+are reported separately when available. Timing includes observation handling,
+preprocessing and model inference, but excludes image decoding, model loading
+and robot execution. The two modes run sequentially on one model, so hardware
+warm-up and power/thermal conditions may influence measured speedup. Numerical
+agreement on one episode is not a tracking accuracy benchmark.
+
+On memory-constrained Jetson devices, available system RAM is shared with the
+GPU and other services. PyTorch allocated memory is not total system/GPU
+memory. TensorRT engine construction can require more memory than inference,
+and its workspace limit does not cap the builder's total memory. The native
+replay is a fallback, not a guarantee that the full optimized engine fits.
+No robot commands are sent.
+
+CPU-only reporting tests:
+
+```bash
+python -m unittest deploy.dobottrack.test_streaming_pytorch
+```
+
 ## Resumable single-environment workflow
 
 If one environment contains all stage dependencies:
